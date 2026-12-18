@@ -10,3 +10,6 @@ __pycache__/
 *.token
 *.key
 *.json
+
+.agentbridge/
+*.sqlite3*
