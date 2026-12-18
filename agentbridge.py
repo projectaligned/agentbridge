@@ -5,8 +5,8 @@ import getpass
 import json
 import re
 import secrets
+import sqlite3
 import sys
-import unicodedata
 import warnings
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -17,14 +17,17 @@ from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
 from typing import Any, NamedTuple, TypeVar
 
+import proposals
+from proposals import Draft, checked
+
 try:
     import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog, ttk
 except ImportError:
     tk = None
 
-LIMIT = 2000
 UNKNOWN = "Delivery uncertain. Check the channel before trying again. No automatic retry."
+ATTEMPTED = "Already attempted. Check Discord before discarding. This draft cannot be sent again."
 T = TypeVar("T")
 
 
@@ -85,20 +88,6 @@ def plain_text(path: Path) -> str:
     return body
 
 
-def checked(text: str) -> str:
-    """Keep the preview and published string identical, including line breaks."""
-    text = text.replace("\r\n", "\n").strip()
-    if not text or len(text.encode("utf-16-le")) > 2 * LIMIT:
-        raise ValueError("Use 1–2,000 characters. Some emoji count twice.")
-    if any(c != "\n" and unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in text):
-        raise ValueError("Remove hidden control characters, tabs or directional formatting.")
-    if re.search(r"(?im)^(?:>+|on .+ wrote:|-+ *(?:forwarded|original) message)", text):
-        raise ValueError("Remove quoted mail history before posting.")
-    if re.search(r"(?i)discord(?:app)?\.com/api/(?:v\d+/)?webhooks/|[a-z0-9_-]{20,}\.[a-z0-9_-]{5,}\.[a-z0-9_-]{20,}", text):
-        raise ValueError("This looks like a Discord credential. Remove it before posting.")
-    return text
-
-
 def request(token: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     if payload is not None and not re.fullmatch(r"/channels/[1-9][0-9]{16,19}/messages", path):
         raise ValueError("Only a channel message endpoint can receive a post.")
@@ -139,9 +128,11 @@ def identity(token: str, target: Target) -> Route:
 class Publication:
     """An immutable text snapshot and a single attempt, even when Discord loses its acknowledgment."""
 
-    def __init__(self, text: str, route: Route) -> None:
+    def __init__(self, text: str, route: Route, draft: Draft | None = None) -> None:
         self._text = checked(text)
         self.route = route
+        self.draft = draft
+        self.cleanup_needed = False
         self.used = False
 
     @property
@@ -155,23 +146,62 @@ class Publication:
         self.used = True
         if token in self.text:
             raise ValueError("Remove the credential from the message.")
+        if self.draft:
+            self.draft = proposals.claim(self.draft, self.text)
         payload = {"content": self.text, "flags": 4, "allowed_mentions": {"parse": [], "replied_user": False},
                    "nonce": secrets.token_hex(12), "enforce_nonce": True}
         try:
             result = request(token, self.route.target.messages, payload)
             if (result.get("channel_id") == self.route.target.channel and (result.get("author") or {}).get("id") == self.route.bot
                     and re.fullmatch("[1-9][0-9]{16,19}", str(result.get("id")))):
+                if self.draft:
+                    try:
+                        proposals.remove(self.draft)
+                    except (OSError, ValueError, sqlite3.Error, RuntimeError):
+                        self.cleanup_needed = True
                 return self.route.target.link + "/" + str(result["id"])
         except (OSError, HTTPException, ValueError, AttributeError):
             pass
         raise RuntimeError(UNKNOWN)
 
 
-def terminal(path: Path | None, link: str | None) -> None:
+def choose_draft() -> Draft | None:
+    drafts = proposals.inbox()
+    if not drafts:
+        print("No local proposals.")
+        return None
+    for index, draft in enumerate(drafts, 1):
+        print(f"{index}. {draft.label}")
+    choice = input("Open a proposal by number or press Return to cancel > ").strip()
+    if not choice:
+        return None
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(drafts):
+        raise ValueError("Choose a proposal number from the list.")
+    draft = drafts[int(choice) - 1]
+    print(f"\nLocal proposal {draft.id[:8]}\n\n{draft.text}\n\nEnd of proposal.")
+    if draft.attempted:
+        print(ATTEMPTED)
+    prompt = "Type DISCARD to delete or press Return to cancel"
+    if not draft.attempted:
+        prompt = "Type REVIEW to continue, DISCARD to delete or press Return to cancel"
+    decision = input(prompt + " > ")
+    if decision == "DISCARD":
+        proposals.remove(draft)
+    if decision == "REVIEW" and not draft.attempted:
+        return draft
+    return None
+
+
+def terminal(path: Path | None, link: str | None, *, inbox: bool = False) -> None:
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         raise ValueError("Run in an interactive terminal for private token entry and local approval.")
+    draft = choose_draft() if inbox else None
+    if inbox and draft is None:
+        return
     target = destination(link or input("Discord channel link > "))
-    if path is None:
+    if draft:
+        text = draft.text
+    elif path is None:
         print("Paste only your final message. Finish with a line containing just a period.")
         lines = []
         while (line := input()) != ".":
@@ -185,16 +215,18 @@ def terminal(path: Path | None, link: str | None) -> None:
         token = getpass.getpass("Your Discord bot token (hidden) > ").strip()
     if token and token in text:
         raise ValueError("Remove the credential from the message.")
-    post = Publication(text, identity(token, target))
+    post = Publication(text, identity(token, target), draft)
     print(f"\nBot {post.route.bot} → #{post.route.name}\n{target.link}\n\n{post.text}\n")
     approval = "POST " + secrets.token_hex(3)
     if input(f"Type {approval} to publish or press Return to cancel > ") != approval:
         print("Canceled.")
         return
     print("Posted", post.submit(token, approved=True))
+    if post.cleanup_needed:
+        print("Already posted. Discard the leftover proposal from the inbox.")
 
 
-def desktop(path: Path | None, link: str | None) -> None:
+def desktop(path: Path | None, link: str | None, *, inbox: bool = False) -> None:
     if tk is None:
         raise ImportError("Tk unavailable")
     try:
@@ -223,7 +255,9 @@ def desktop(path: Path | None, link: str | None) -> None:
     ttk.Label(frame, text="Review a Discord post", font=("Helvetica", 20, "bold")).grid(row=0, column=0, sticky="w")
     ttk.Label(frame, text=target.link).grid(
         row=1, column=0, columnspan=2, sticky="w", pady=(6, 20))
-    ttk.Label(frame, text="Message").grid(row=2, column=0, sticky="w")
+    draft: Draft | None = None
+    heading = tk.StringVar(value="Message")
+    ttk.Label(frame, textvariable=heading).grid(row=2, column=0, sticky="w")
     editor = tk.Text(frame, width=65, height=13, wrap="word", padx=10, pady=10, undo=False, exportselection=False)
     editor.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=6)
     ttk.Label(frame, text="Your bot token · held in memory for this window only").grid(
@@ -232,6 +266,83 @@ def desktop(path: Path | None, link: str | None) -> None:
     secret.grid(row=5, column=0, columnspan=2, sticky="ew")
     status = tk.StringVar(value="Review checks the bot and channel. Only Post sends text.")
     ttk.Label(frame, textvariable=status, wraplength=410).grid(row=6, column=0, sticky="w", pady=(20, 0))
+
+    def replace_editor(body: str, selected: Draft | None) -> None:
+        nonlocal draft
+        if editor.get("1.0", "end-1c") and not messagebox.askyesno(
+            "Replace message?", "This replaces the text in the editor. Unsaved edits will be lost.", parent=root
+        ):
+            return
+        draft = selected
+        heading.set(f"Proposal {draft.id[:8]} · edit before review" if draft else "Message")
+        status.set("Only Post sends text. Edits stay in this window until then.")
+        editor.delete("1.0", "end")
+        editor.insert("1.0", body)
+        editor.focus_set()
+
+    def open_inbox() -> None:
+        assert tk is not None
+        try:
+            drafts = proposals.inbox()
+        except (OSError, ValueError, sqlite3.Error, RuntimeError):
+            messagebox.showerror("Inbox unavailable", "Check your local inbox permissions.", parent=root)
+            return
+        if not drafts:
+            messagebox.showinfo("Local proposals", "No proposals waiting for review.", parent=root)
+            return
+        dialog = tk.Toplevel(root)
+        dialog.title("Local proposals · agentbridge")
+        dialog.transient(root)
+        dialog.grab_set()
+        panel = ttk.Frame(dialog, padding=14)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Select a proposal to review locally. Opening sends nothing.").pack(anchor="w")
+        items = tk.Listbox(panel, width=78, height=min(10, len(drafts)), exportselection=False)
+        bar = ttk.Scrollbar(panel, command=items.yview)
+        items.configure(yscrollcommand=bar.set)
+        controls = ttk.Frame(panel)
+        controls.pack(side="bottom", fill="x")
+        bar.pack(side="right", fill="y", pady=12)
+        items.pack(fill="both", expand=True, pady=12)
+        for item in drafts:
+            items.insert("end", item.label)
+        items.selection_set(0)
+
+        def choose(discard: bool = False) -> None:
+            nonlocal draft
+            if not items.curselection():
+                return
+            item = drafts[items.curselection()[0]]
+            if discard:
+                warning = ATTEMPTED + "\n\n" if item.attempted else ""
+                if draft and draft.id == item.id:
+                    warning += "This also clears the open editor and any unsaved edits.\n\n"
+                if not messagebox.askyesno("Discard local proposal?", warning + item.text, parent=dialog, default="no"):
+                    return
+                try:
+                    proposals.remove(item)
+                except (OSError, ValueError, sqlite3.Error, RuntimeError):
+                    messagebox.showerror("Could not discard", "Check local inbox access.", parent=dialog)
+                    return
+                if draft and item.id == draft.id:
+                    draft = None
+                    heading.set("Message")
+                    editor.delete("1.0", "end")
+                status.set("Local proposal discarded.")
+                dialog.destroy()
+            elif item.attempted:
+                messagebox.showinfo("Check Discord", ATTEMPTED + "\n\n" + item.text, parent=dialog)
+            else:
+                dialog.destroy()
+                replace_editor(item.text, item)
+
+        ttk.Button(controls, text="Discard…", command=lambda: choose(True)).pack(side="left")
+        ttk.Button(controls, text="Open", command=choose).pack(side="right")
+        ttk.Button(controls, text="Close", command=dialog.destroy).pack(side="right", padx=8)
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        items.bind("<Double-Button-1>", lambda _: choose())
+        items.bind("<Return>", lambda _: choose())
+        items.focus_set()
 
     def load_file() -> None:
         selected = filedialog.askopenfilename(filetypes=[("Email or text", "*.eml *.txt")])
@@ -242,12 +353,11 @@ def desktop(path: Path | None, link: str | None) -> None:
         except (OSError, ValueError, LookupError):
             messagebox.showerror("Unable to open file", "Paste the final plain text instead.")
             return
-        editor.delete("1.0", "end")
-        editor.insert("1.0", body)
+        replace_editor(body, None)
 
     def editable(note: str) -> None:
         editor.configure(state="normal")
-        for control in (button, open_button, secret):
+        for control in (button, open_button, inbox_button, secret):
             control.state(["!disabled"])
         status.set(note)
 
@@ -268,16 +378,21 @@ def desktop(path: Path | None, link: str | None) -> None:
             except (ValueError, RuntimeError) as exc:
                 failure(str(exc))
                 return
-            except (OSError, HTTPException, LookupError, TypeError, AttributeError):
+            except (OSError, HTTPException, LookupError, TypeError, AttributeError, sqlite3.Error):
                 failure(UNKNOWN)
                 return
             done(result)
 
         root.after(75, poll)
 
-    def posted(url: str) -> None:
+    def posted(url: str, post: Publication) -> None:
+        nonlocal draft
+        draft = None
+        heading.set("Message")
         editable("Posted to Discord.")
         editor.delete("1.0", "end")
+        if post.cleanup_needed:
+            url += "\nAlready posted. Discard the leftover proposal from the inbox."
         messagebox.showinfo("Posted", url)
 
     def confirm(post: Publication, token: str) -> None:
@@ -305,7 +420,7 @@ def desktop(path: Path | None, link: str | None) -> None:
         def approve() -> None:
             panel.destroy()
             status.set("Posting…")
-            background(lambda: post.submit(token, approved=True), posted)
+            background(lambda: post.submit(token, approved=True), lambda url: posted(url, post))
 
         back = ttk.Button(controls, text="Back to edit", command=cancel)
         back.pack(side="left")
@@ -324,17 +439,23 @@ def desktop(path: Path | None, link: str | None) -> None:
             failure(str(exc))
             return
         editor.configure(state="disabled")
-        for control in (button, open_button, secret):
+        for control in (button, open_button, inbox_button, secret):
             control.state(["disabled"])
         status.set("Checking bot and channel…")
-        background(lambda: identity(token, target), lambda route: confirm(Publication(text, route), token))
+        background(lambda: identity(token, target), lambda route: confirm(Publication(text, route, draft), token))
 
-    open_button = ttk.Button(frame, text="Open email…", command=load_file)
-    open_button.grid(row=2, column=1, sticky="e")
+    sources = ttk.Frame(frame)
+    sources.grid(row=2, column=1, sticky="e")
+    inbox_button = ttk.Button(sources, text="Proposals…", command=open_inbox)
+    inbox_button.pack(side="left", padx=(0, 6))
+    open_button = ttk.Button(sources, text="Open email…", command=load_file)
+    open_button.pack(side="left")
     button = ttk.Button(frame, text="Review…", command=review)
     button.grid(row=6, column=1, sticky="e", pady=(20, 0))
     if path:
         editor.insert("1.0", plain_text(path))
+    if inbox:
+        root.after_idle(open_inbox)
     editor.focus_set()
     with ThreadPoolExecutor(max_workers=1) as pool:
         root.mainloop()
@@ -345,23 +466,26 @@ def main() -> None:
     parser.add_argument("--channel", metavar="URL", help="server channel link (otherwise prompted locally)")
     parser.add_argument("--invite", metavar="PUBLIC_APP_ID", help="print a public bot install link and exit")
     parser.add_argument("--terminal", action="store_true", help="use an interactive terminal instead of Tk")
+    parser.add_argument("--inbox", action="store_true", help="choose a saved local proposal")
     parser.add_argument("file", type=Path, nargs="?", help="optional local .eml or .txt file")
     args = parser.parse_args()
+    if args.inbox and (args.file or args.invite):
+        parser.error("--inbox cannot be used with a file or --invite")
     try:
         if args.invite:
             target = destination(args.channel or input("Discord channel link > "))
             print(invite(args.invite, target))
         elif args.terminal:
-            terminal(args.file, args.channel)
+            terminal(args.file, args.channel, inbox=args.inbox)
         else:
             try:
-                desktop(args.file, args.channel)
+                desktop(args.file, args.channel, inbox=args.inbox)
             except ImportError:
                 print("Tk unavailable. Using terminal mode.")
-                terminal(args.file, args.channel)
+                terminal(args.file, args.channel, inbox=args.inbox)
     except (EOFError, KeyboardInterrupt):
         raise SystemExit("Canceled. Check the channel if posting had already started.") from None
-    except (OSError, ValueError, RuntimeError, LookupError, getpass.GetPassWarning) as exc:
+    except (OSError, ValueError, RuntimeError, LookupError, getpass.GetPassWarning, sqlite3.Error) as exc:
         raise SystemExit(str(exc)) from None
 
 
