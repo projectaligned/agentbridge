@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.DS_Store
+*.eml
+*.txt
+*.log
+.env*
+*.token
+*.key
+*.json
